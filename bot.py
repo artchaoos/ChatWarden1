@@ -6,7 +6,9 @@ from aiohttp import web
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import Command
 from aiogram.types import Message
-from train_fixed import sanitize_text, build_and_save_model
+from train import sanitize_text, build_and_save_model
+
+
 
 logging.basicConfig(level=logging.INFO)
 
