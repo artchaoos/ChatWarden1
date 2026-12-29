@@ -1,6 +1,5 @@
 import re
 import unicodedata
-import joblib
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.linear_model import LogisticRegression
 from sklearn.pipeline import make_pipeline
@@ -212,7 +211,7 @@ normal_texts = [
     "не ведіться на цих скамерів які обіцяють легкі гроші в інтернеті"
 ]
 
-def build_and_save_model(extra_scam: list[str] | None = None):
+def build_model(extra_scam: list[str] | None = None):
     current_scam = scam_texts + (extra_scam or [])
     # 2:1 normal:scam ratio for better calibration
     balanced_normal = normal_texts * 2
@@ -224,7 +223,6 @@ def build_and_save_model(extra_scam: list[str] | None = None):
     word_vec = TfidfVectorizer(ngram_range=(1, 3), analyzer="word", min_df=1, max_features=20000)
     char_vec = TfidfVectorizer(ngram_range=(3, 5), analyzer="char_wb", min_df=1, max_features=10000)
 
-    from sklearn.pipeline import FeatureUnion
     model = make_pipeline(
         FeatureUnion([
             ("word", word_vec),
@@ -233,16 +231,10 @@ def build_and_save_model(extra_scam: list[str] | None = None):
         LogisticRegression(C=1.2, max_iter=1000, class_weight="balanced")
     )
     model.fit(X, y)
-    joblib.dump(model, "model.joblib")
-    # Also save to /tmp for Render persistence
-    try:
-        joblib.dump(model, "/tmp/model.joblib")
-    except Exception:
-        pass
     return model
 
 if __name__ == "__main__":
-    build_and_save_model()
+    build_model()
     print(f"Модель успішно натренована на {len(scam_texts) + len(normal_texts) * 2} прикладах!")
     print(f"  Base scam: {len(base_scam)}")
     print(f"  Generated: {len(generated_scam)}")
