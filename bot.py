@@ -35,7 +35,7 @@ IMMUNITY_THRESHOLD = 10
 # Кеш адмінів: chat_id -> (час наступного оновлення, ID адмінів)
 admins_cache: dict[int, tuple[float, set[int]]] = {}
 admins_locks: dict[int, asyncio.Lock] = {}
-ADMINS_CACHE_SECONDS = 300
+ADMINS_CACHE_SECONDS = 3600
 ADMINS_RETRY_SECONDS = 30
 
 # Кеш ID прив'язаних каналів для супергруп
@@ -121,7 +121,7 @@ async def is_chat_admin(chat_id: int, user_id: int) -> bool:
     return user_id in admins
 
 async def is_chat_admin_now(chat_id: int, user_id: int) -> bool:
-    """Точна перевірка перед баном: кеш може не знати щойно призначеного адміна"""
+    """Точна перевірка для команд і перед баном: кеш може не знати про нових і знятих адмінів"""
     try:
         member = await bot.get_chat_member(chat_id, user_id)
         return member.status in ("administrator", "creator")
@@ -151,7 +151,7 @@ async def cmd_train_spam(message: Message):
     if not message.from_user:
         return
 
-    if not await is_chat_admin(message.chat.id, message.from_user.id):
+    if not await is_chat_admin_now(message.chat.id, message.from_user.id):
         return
 
     # Rate limit /train per admin
@@ -208,7 +208,7 @@ async def cmd_train_spam(message: Message):
 # Мають стояти перед основним фільтром, бо він перехоплює всі повідомлення групи
 @dp.message(F.chat.type.in_({"group", "supergroup"}), Command("stats"))
 async def cmd_stats(message: Message):
-    if not message.from_user or not await is_chat_admin(message.chat.id, message.from_user.id):
+    if not message.from_user or not await is_chat_admin_now(message.chat.id, message.from_user.id):
         raise SkipHandler  # Не адмін: далі працює звичайний фільтр
     cache_size = len(user_message_counts)
     immune_users = sum(1 for c in user_message_counts.values() if c >= IMMUNITY_THRESHOLD)
@@ -225,7 +225,7 @@ async def cmd_stats(message: Message):
 @dp.message(F.chat.type.in_({"group", "supergroup"}), Command("test"))
 async def cmd_test(message: Message):
     """Admin command to test ML probability on a reply"""
-    if not message.from_user or not await is_chat_admin(message.chat.id, message.from_user.id):
+    if not message.from_user or not await is_chat_admin_now(message.chat.id, message.from_user.id):
         raise SkipHandler  # Не адмін: далі працює звичайний фільтр
     target = message.reply_to_message
     if not target or not (target.text or target.caption):
