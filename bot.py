@@ -1,14 +1,15 @@
 import asyncio
+import html
 import logging
 import os
-import joblib
+import time
 from aiohttp import web
 from aiogram import Bot, Dispatcher, F
+from aiogram.dispatcher.event.bases import SkipHandler
 from aiogram.filters import Command
 from aiogram.types import Message
-from train import sanitize_text, build_and_save_model
-
-
+from storage import SQLiteStorage, create_storage
+from train import build_model, sanitize_text
 
 logging.basicConfig(level=logging.INFO)
 
@@ -19,17 +20,23 @@ if not TOKEN:
 bot = Bot(token=TOKEN)
 dp = Dispatcher()
 
-# Load model - try /tmp first (persists on Render), fallback to repo
-model_path = "/tmp/model.joblib" if os.path.exists("/tmp/model.joblib") else "model.joblib"
-ml_model = joblib.load(model_path)
-logging.info(f"📦 Модель завантажена з {model_path}")
+storage = create_storage()
 
+# Модель навчається під час запуску (див. main), щоб врахувати приклади з /train
+ml_model = None
+train_lock = asyncio.Lock()
 extra_scam_examples: list[str] = []
 
-# Кеш репутації учасників з лімітом на 2500 юзерів (LRU-логіка)
+# Лічильники повідомлень усіх учасників. Копія в пам'яті, постійна версія в базі
 user_message_counts: dict[int, int] = {}
-MAX_TRACKED_USERS = 2500
+unsaved_users: set[int] = set()
 IMMUNITY_THRESHOLD = 10
+
+# Кеш адмінів: chat_id -> (час наступного оновлення, ID адмінів)
+admins_cache: dict[int, tuple[float, set[int]]] = {}
+admins_locks: dict[int, asyncio.Lock] = {}
+ADMINS_CACHE_SECONDS = 3600
+ADMINS_RETRY_SECONDS = 30
 
 # Кеш ID прив'язаних каналів для супергруп
 linked_channels_cache: dict[int, int | None] = {}
@@ -39,14 +46,48 @@ train_cooldown: dict[int, float] = {}
 TRAIN_COOLDOWN_SECONDS = 30
 
 def record_user_activity(user_id: int, new_count: int):
-    """Оновлює лічильник повідомлень юзера і чистить найстаріших, якщо юзерів > 2500"""
-    if user_id in user_message_counts:
-        del user_message_counts[user_id]
+    """Оновлює лічильник повідомлень юзера і позначає його для запису в базу"""
     user_message_counts[user_id] = new_count
+    unsaved_users.add(user_id)
 
-    if len(user_message_counts) > MAX_TRACKED_USERS:
-        oldest_user_id = next(iter(user_message_counts))
-        del user_message_counts[oldest_user_id]
+async def load_user_counts():
+    """Додає лічильники з бази, не зменшуючи тих, що вже є в пам'яті"""
+    for user_id, count in (await storage.load_counts()).items():
+        if count > user_message_counts.get(user_id, 0):
+            user_message_counts[user_id] = count
+
+async def flush_user_counts():
+    if not unsaved_users:
+        return
+    batch = {user_id: user_message_counts[user_id] for user_id in unsaved_users}
+    unsaved_users.clear()
+    try:
+        await storage.save_counts(batch)
+    except BaseException:
+        unsaved_users.update(batch)  # Спробуємо ще раз під час наступного запису
+        raise
+
+async def flush_loop():
+    # Перший запис раніше: під час деплою старий сервер ще міг дописати
+    # лічильники після нашого старту, тому один раз перечитуємо базу
+    delay = min(120, storage.flush_interval)
+    reloaded = False
+    while True:
+        await asyncio.sleep(delay)
+        delay = storage.flush_interval
+        try:
+            await flush_user_counts()
+            if not reloaded:
+                await load_user_counts()
+                reloaded = True
+        except Exception as e:
+            logging.error(f"❌ Не вдалося зберегти лічильники: {e!r}")
+
+async def retrain_model():
+    """Навчає модель у потоці, щоб не блокувати обробку повідомлень"""
+    global ml_model
+    async with train_lock:
+        ml_model = await asyncio.to_thread(build_model, extra_scam_examples * 3)
 
 def check_is_scam(raw_text: str) -> tuple[bool, float]:
     """Перевіряє текст на спам. Повертає (is_scam, probability).
@@ -65,11 +106,27 @@ def has_links_or_mentions(message: Message) -> bool:
     return False
 
 async def is_chat_admin(chat_id: int, user_id: int) -> bool:
+    """Перевіряє адміна за кешем, щоб не питати Telegram про кожне повідомлення"""
+    async with admins_locks.setdefault(chat_id, asyncio.Lock()):
+        refresh_at, admins = admins_cache.get(chat_id, (0.0, set()))
+        if time.monotonic() >= refresh_at:
+            try:
+                members = await bot.get_chat_administrators(chat_id)
+                admins = {member.user.id for member in members}
+                ttl = ADMINS_CACHE_SECONDS
+            except Exception as e:
+                logging.error(f"❌ Не вдалося отримати адмінів чату {chat_id}: {e}")
+                ttl = ADMINS_RETRY_SECONDS  # Поки що лишаємо старий список
+            admins_cache[chat_id] = (time.monotonic() + ttl, admins)
+    return user_id in admins
+
+async def is_chat_admin_now(chat_id: int, user_id: int) -> bool:
+    """Точна перевірка для команд і перед баном: кеш може не знати про нових і знятих адмінів"""
     try:
         member = await bot.get_chat_member(chat_id, user_id)
         return member.status in ("administrator", "creator")
     except Exception:
-        return False
+        return await is_chat_admin(chat_id, user_id)
 
 async def get_linked_channel_id(chat_id: int) -> int | None:
     """Отримує ID основного каналу, якщо група використовується для коментарів"""
@@ -91,15 +148,13 @@ async def ban_user(chat_id: int, user_id: int, user_name: str, reason: str):
 # --- КОМАНДА /train (ТІЛЬКИ ДЛЯ АДМІНІВ) ---
 @dp.message(F.chat.type.in_({"group", "supergroup"}), Command("train"))
 async def cmd_train_spam(message: Message):
-    global ml_model
     if not message.from_user:
         return
 
-    if not await is_chat_admin(message.chat.id, message.from_user.id):
+    if not await is_chat_admin_now(message.chat.id, message.from_user.id):
         return
 
     # Rate limit /train per admin
-    import time
     now = time.time()
     admin_id = message.from_user.id
     if admin_id in train_cooldown and now - train_cooldown[admin_id] < TRAIN_COOLDOWN_SECONDS:
@@ -127,7 +182,7 @@ async def cmd_train_spam(message: Message):
         except Exception as e:
             logging.error(f"❌ Не вдалося забанити канал: {e}")
     elif target.from_user:
-        if await is_chat_admin(message.chat.id, target.from_user.id):
+        if await is_chat_admin_now(message.chat.id, target.from_user.id):
             return
         try:
             await target.delete()
@@ -136,15 +191,55 @@ async def cmd_train_spam(message: Message):
         await ban_user(message.chat.id, target.from_user.id, target.from_user.full_name, "Ручний бан через /train")
 
     if spam_text.strip():
-        extra_scam_examples.extend([spam_text] * 3)
-        # Run retraining in thread pool to avoid blocking event loop
-        loop = asyncio.get_running_loop()
-        ml_model = await loop.run_in_executor(None, build_and_save_model, extra_scam_examples)
+        if spam_text not in extra_scam_examples:
+            extra_scam_examples.append(spam_text)
+        try:
+            await storage.add_example(spam_text)
+        except Exception as e:
+            logging.error(f"❌ Не вдалося зберегти приклад у базу: {e!r}")
+        await retrain_model()
         logging.info(f"🧠 Модель донавчена на новій фразі: {spam_text[:45]}")
         try:
             await message.reply("✅ Модель оновлено")
         except Exception:
             pass
+
+# --- ADMIN COMMANDS ---
+# Мають стояти перед основним фільтром, бо він перехоплює всі повідомлення групи
+@dp.message(F.chat.type.in_({"group", "supergroup"}), Command("stats"))
+async def cmd_stats(message: Message):
+    if not message.from_user or not await is_chat_admin_now(message.chat.id, message.from_user.id):
+        raise SkipHandler  # Не адмін: далі працює звичайний фільтр
+    cache_size = len(user_message_counts)
+    immune_users = sum(1 for c in user_message_counts.values() if c >= IMMUNITY_THRESHOLD)
+    extra_examples = len(extra_scam_examples)
+    await message.reply(
+        f"📊 <b>Bot Stats</b>\n"
+        f"Tracked users: {cache_size}\n"
+        f"Immune (≥{IMMUNITY_THRESHOLD} msgs): {immune_users}\n"
+        f"Extra scam examples: {extra_examples}\n"
+        f"Model threshold: 0.65",
+        parse_mode="HTML"
+    )
+
+@dp.message(F.chat.type.in_({"group", "supergroup"}), Command("test"))
+async def cmd_test(message: Message):
+    """Admin command to test ML probability on a reply"""
+    if not message.from_user or not await is_chat_admin_now(message.chat.id, message.from_user.id):
+        raise SkipHandler  # Не адмін: далі працює звичайний фільтр
+    target = message.reply_to_message
+    if not target or not (target.text or target.caption):
+        await message.reply("Reply to a message with text to test")
+        return
+    text = target.text or target.caption
+    is_scam, prob = check_is_scam(text)
+    clean = sanitize_text(text)
+    await message.reply(
+        f"🔬 <b>ML Test</b>\n"
+        f"Scam: {'YES' if is_scam else 'NO'} ({prob:.4f})\n"
+        f"Cleaned: <code>{html.escape(clean[:200])}</code>",
+        parse_mode="HTML"
+    )
 
 # --- ОСНОВНИЙ ФІЛЬТР ПОВІДОМЛЕНЬ ---
 @dp.message(F.chat.type.in_({"group", "supergroup"}))
@@ -183,11 +278,12 @@ async def handle_group_message(message: Message):
     # 2. Перевірка імунітету (10+ нормальних повідомлень)
     msg_count = user_message_counts.get(user_id, 0)
     if msg_count >= IMMUNITY_THRESHOLD:
-        record_user_activity(user_id, msg_count)  # Оновлюємо активність у кеші
         return
 
     # 3. Блок репостів від новачків
     if message.forward_origin is not None:
+        if await is_chat_admin_now(message.chat.id, user_id):
+            return
         try:
             await message.delete()
         except Exception:
@@ -197,6 +293,8 @@ async def handle_group_message(message: Message):
 
     # 4. Блок посилань/згадок від новачків
     if has_links_or_mentions(message):
+        if await is_chat_admin_now(message.chat.id, user_id):
+            return
         try:
             await message.delete()
         except Exception:
@@ -209,6 +307,8 @@ async def handle_group_message(message: Message):
     logging.info(f"Юзер: {message.from_user.full_name} [{msg_count}/{IMMUNITY_THRESHOLD}] | Скам: {prob:.2f} | Текст: {text[:35]}")
 
     if is_scam:
+        if await is_chat_admin_now(message.chat.id, user_id):
+            return
         try:
             await message.delete()
         except Exception:
@@ -216,42 +316,6 @@ async def handle_group_message(message: Message):
         await ban_user(message.chat.id, user_id, message.from_user.full_name, f"ML ({prob:.2f}): {text[:35]}")
     else:
         record_user_activity(user_id, msg_count + 1)
-
-# --- ADMIN COMMANDS ---
-@dp.message(F.chat.type.in_({"group", "supergroup"}), Command("stats"))
-async def cmd_stats(message: Message):
-    if not message.from_user or not await is_chat_admin(message.chat.id, message.from_user.id):
-        return
-    cache_size = len(user_message_counts)
-    immune_users = sum(1 for c in user_message_counts.values() if c >= IMMUNITY_THRESHOLD)
-    extra_examples = len(extra_scam_examples)
-    await message.reply(
-        f"📊 <b>Bot Stats</b>\n"
-        f"Tracked users: {cache_size}/{MAX_TRACKED_USERS}\n"
-        f"Immune (≥{IMMUNITY_THRESHOLD} msgs): {immune_users}\n"
-        f"Extra scam examples: {extra_examples}\n"
-        f"Model threshold: 0.65",
-        parse_mode="HTML"
-    )
-
-@dp.message(F.chat.type.in_({"group", "supergroup"}), Command("test"))
-async def cmd_test(message: Message):
-    """Admin command to test ML probability on a reply"""
-    if not message.from_user or not await is_chat_admin(message.chat.id, message.from_user.id):
-        return
-    target = message.reply_to_message
-    if not target or not (target.text or target.caption):
-        await message.reply("Reply to a message with text to test")
-        return
-    text = target.text or target.caption
-    is_scam, prob = check_is_scam(text)
-    clean = sanitize_text(text)
-    await message.reply(
-        f"🔬 <b>ML Test</b>\n"
-        f"Scam: {'YES' if is_scam else 'NO'} ({prob:.4f})\n"
-        f"Cleaned: <code>{clean[:200]}</code>",
-        parse_mode="HTML"
-    )
 
 async def health_check(request):
     return web.Response(text="Bot is alive!")
@@ -265,10 +329,37 @@ async def start_web_server():
     site = web.TCPSite(runner, "0.0.0.0", port)
     await site.start()
 
+async def load_state():
+    """Завантажує дані з бази. Без лічильників бот банив би давніх учасників,
+    тому якщо база недоступна, краще не стартувати зовсім"""
+    for attempt in range(1, 6):
+        try:
+            await load_user_counts()
+            extra_scam_examples[:] = await storage.load_examples()
+            break
+        except Exception as e:
+            if attempt == 5:
+                raise
+            logging.warning(f"⏳ База недоступна (спроба {attempt}/5): {e!r}")
+            await asyncio.sleep(attempt * 2)
+    logging.info(f"💾 Завантажено учасників: {len(user_message_counts)}, прикладів /train: {len(extra_scam_examples)}")
+
 async def main():
+    if isinstance(storage, SQLiteStorage) and os.environ.get("RENDER"):
+        logging.warning("⚠️ DATABASE_URL не задано: на Render дані зникнуть після перезапуску")
     await start_web_server()
-    await bot.delete_webhook(drop_pending_updates=True)
-    await dp.start_polling(bot)
+    await load_state()
+    await retrain_model()
+    logging.info("📦 Модель навчена")
+
+    flush_task = asyncio.create_task(flush_loop())
+    try:
+        await bot.delete_webhook(drop_pending_updates=True)
+        await dp.start_polling(bot)
+    finally:
+        flush_task.cancel()
+        await asyncio.gather(flush_task, return_exceptions=True)
+        await flush_user_counts()
 
 if __name__ == "__main__":
     asyncio.run(main())
