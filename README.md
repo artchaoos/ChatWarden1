@@ -7,6 +7,7 @@ A Telegram bot that keeps spam and scams out of group chats. It is built for Ukr
 - **Deletes scam messages and bans the sender**, using the classifier and, if enabled, Cloudflare Workers AI.
 - **Bans newcomers who post links, @mentions or forwarded messages.**
 - **Blocks posts made on behalf of outside channels.** The group itself and its linked channel are allowed.
+- **Leaves existing members alone.** People who were in the group before the bot are trusted from the start.
 - **Sees through common tricks**, such as emoji stuffing, Latin letters mixed into Cyrillic words and invisible characters.
 - **Learns from admins.** Reply to a missed spam message with `/train` and the model retrains right away.
 - **Checks edited messages** as well as new ones.
@@ -16,11 +17,26 @@ A Telegram bot that keeps spam and scams out of group chats. It is built for Ukr
 1. A post from an outside channel is deleted and the channel is banned.
 2. Bots, group admins, messages without text or a caption, and messages starting with `/` are skipped.
 3. Members with 10 or more accepted messages are trusted and skipped. The count is shared across all groups the bot is in.
-4. A forwarded message, link or @mention from anyone else leads to deletion and a ban.
-5. The classifier gives the text a spam probability. Above 0.65 counts as spam.
-6. If the probability is between 0.3 and 0.9 and the text has at least 12 letters, the AI is asked, and its answer replaces the classifier's. If the AI is off or unavailable, the classifier decides.
+4. Members who were in the group before the bot are trusted and skipped. See [Existing members](#existing-members).
+5. A forwarded message, link or @mention from anyone else leads to deletion and a ban.
+6. The classifier gives the text a spam probability. Above 0.65 counts as spam.
+7. If the probability is between 0.3 and 0.9 and the text has at least 12 letters, the AI is asked, and its answer replaces the classifier's. If the AI is off or unavailable, the classifier decides.
 
 Spam is deleted and its author is banned. Any other message adds one to the author's count.
+
+### Existing members
+
+Telegram does not give bots a member list, so the bot works it out from who joins:
+
+- **Joined while the bot was in the group:** a newcomer, checked until 10 accepted messages. Leaving and joining again also counts as joining.
+- **A member whose join the bot never saw:** an existing member, trusted.
+- **Not a member**, for example someone commenting on a post of the linked channel: checked like a newcomer.
+
+Things to know:
+
+- The bot must be an admin to be told about joins, so make it one as soon as you add it.
+- Spammers who were already in the group are trusted too. Remove them by hand or with `/train`.
+- Telegram keeps missed updates for up to 24 hours. Anyone who joins during a longer outage is treated as an existing member. The same can happen if the bot crashes before saving recent joins.
 
 ## Commands
 
@@ -30,7 +46,7 @@ All commands work in groups and only for admins.
 | --- | --- |
 | `/train` (as a reply) | Deletes the message, bans its author or channel, and retrains the model on its text. Limited to once every 30 seconds per admin. Messages from other admins are left alone. |
 | `/test` (as a reply) | Shows the spam probability, the AI verdict and the cleaned text. Takes no action. |
-| `/stats` | Shows the number of tracked and trusted users, the number of learned examples, and whether the AI is on. |
+| `/stats` | Shows the number of tracked and trusted users, the number of people who joined this group since the bot was added, the number of learned examples, and whether the AI is on. |
 
 ## Getting started
 
@@ -68,9 +84,9 @@ Settings are read from environment variables. The bot does not load `.env` files
 
 ### Storage
 
-The database keeps each user's message count and the examples added with `/train`. Tables are created automatically.
+The database keeps each user's message count, who joined each group since the bot was added, and the examples added with `/train`. Tables are created automatically.
 
-On hosts with a temporary disk, such as Render, set `DATABASE_URL`, or this data will be lost on restart. The Postgres storage is tuned for [Neon](https://neon.tech): it connects only when needed and saves counts every 15 minutes, so the database can go to sleep.
+On hosts with a temporary disk, such as Render, set `DATABASE_URL`, or this data will be lost on restart. The Postgres storage is tuned for [Neon](https://neon.tech): it connects only when needed and saves counts and joins every 15 minutes, so the database can go to sleep.
 
 ### AI check
 

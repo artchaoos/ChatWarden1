@@ -12,6 +12,9 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 SCHEMA = (
     "CREATE TABLE IF NOT EXISTS user_counts (user_id BIGINT PRIMARY KEY, msg_count INTEGER NOT NULL)",
     "CREATE TABLE IF NOT EXISTS scam_examples (text TEXT NOT NULL)",
+    # Хто вступив у чат уже при боті
+    "CREATE TABLE IF NOT EXISTS chat_joins "
+    "(chat_id BIGINT NOT NULL, user_id BIGINT NOT NULL, PRIMARY KEY (chat_id, user_id))",
 )
 
 
@@ -40,6 +43,14 @@ class SQLiteStorage:
             "INSERT INTO user_counts VALUES (?, ?) ON CONFLICT (user_id) "
             "DO UPDATE SET msg_count = MAX(msg_count, excluded.msg_count)",
             list(counts.items()),
+        )
+
+    async def load_joins(self) -> set[tuple[int, int]]:
+        return set(await asyncio.to_thread(self._run, "SELECT chat_id, user_id FROM chat_joins"))
+
+    async def save_joins(self, joins: set[tuple[int, int]]) -> None:
+        await asyncio.to_thread(
+            self._run, "INSERT INTO chat_joins VALUES (?, ?) ON CONFLICT DO NOTHING", list(joins)
         )
 
     async def load_examples(self) -> list[str]:
@@ -88,6 +99,18 @@ class PostgresStorage:
             "SET msg_count = GREATEST(user_counts.msg_count, excluded.msg_count)",
             list(counts.keys()),
             list(counts.values()),
+        )
+
+    async def load_joins(self) -> set[tuple[int, int]]:
+        return {tuple(row) for row in await self._run("fetch", "SELECT chat_id, user_id FROM chat_joins")}
+
+    async def save_joins(self, joins: set[tuple[int, int]]) -> None:
+        rows = list(joins)
+        await self._run(
+            "execute",
+            "INSERT INTO chat_joins SELECT * FROM unnest($1::bigint[], $2::bigint[]) ON CONFLICT DO NOTHING",
+            [chat_id for chat_id, _ in rows],
+            [user_id for _, user_id in rows],
         )
 
     async def load_examples(self) -> list[str]:
