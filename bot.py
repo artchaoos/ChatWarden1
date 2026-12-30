@@ -8,6 +8,7 @@ from aiogram import Bot, Dispatcher, F
 from aiogram.dispatcher.event.bases import SkipHandler
 from aiogram.filters import Command
 from aiogram.types import Message
+from ai import ask_ai, is_enabled as ai_enabled
 from storage import SQLiteStorage, create_storage
 from train import build_model, sanitize_text
 
@@ -26,6 +27,12 @@ storage = create_storage()
 ml_model = None
 train_lock = asyncio.Lock()
 extra_scam_examples: list[str] = []
+
+# Коли локальна модель вагається, питаємо AI. Дуже короткі тексти ("ок", "+")
+# не надсилаємо, щоб не витрачати ліміт
+SCAM_THRESHOLD = 0.65
+AI_ZONE = (0.3, 0.9)
+AI_MIN_LETTERS = 12
 
 # Лічильники повідомлень усіх учасників. Копія в пам'яті, постійна версія в базі
 user_message_counts: dict[int, int] = {}
@@ -96,7 +103,16 @@ def check_is_scam(raw_text: str) -> tuple[bool, float]:
     if not clean_text:
         return False, 0.0
     prob = float(ml_model.predict_proba([clean_text])[0][1])
-    return prob > 0.65, prob
+    return prob > SCAM_THRESHOLD, prob
+
+async def ask_ai_if_unsure(raw_text: str, prob: float) -> bool | None:
+    """Думка AI про сумнівний текст. None, якщо вона не потрібна або недоступна"""
+    clean_text = sanitize_text(raw_text)
+    if not AI_ZONE[0] <= prob <= AI_ZONE[1]:
+        return None
+    if sum(ch.isalpha() for ch in clean_text) < AI_MIN_LETTERS:
+        return None
+    return await ask_ai(clean_text)
 
 def has_links_or_mentions(message: Message) -> bool:
     entities = message.entities or message.caption_entities or []
@@ -218,7 +234,8 @@ async def cmd_stats(message: Message):
         f"Tracked users: {cache_size}\n"
         f"Immune (≥{IMMUNITY_THRESHOLD} msgs): {immune_users}\n"
         f"Extra scam examples: {extra_examples}\n"
-        f"Model threshold: 0.65",
+        f"Model threshold: {SCAM_THRESHOLD}\n"
+        f"AI: {'on' if ai_enabled() else 'off'}",
         parse_mode="HTML"
     )
 
@@ -234,9 +251,11 @@ async def cmd_test(message: Message):
     text = target.text or target.caption
     is_scam, prob = check_is_scam(text)
     clean = sanitize_text(text)
+    ai_verdict = {True: "SPAM", False: "OK", None: "-"}[await ask_ai_if_unsure(text, prob)]
     await message.reply(
         f"🔬 <b>ML Test</b>\n"
         f"Scam: {'YES' if is_scam else 'NO'} ({prob:.4f})\n"
+        f"AI: {ai_verdict}\n"
         f"Cleaned: <code>{html.escape(clean[:200])}</code>",
         parse_mode="HTML"
     )
@@ -304,7 +323,10 @@ async def handle_group_message(message: Message):
 
     # 5. Перевірка ML-моделлю
     is_scam, prob = check_is_scam(text)
-    logging.info(f"Юзер: {message.from_user.full_name} [{msg_count}/{IMMUNITY_THRESHOLD}] | Скам: {prob:.2f} | Текст: {text[:35]}")
+    ai_verdict = await ask_ai_if_unsure(text, prob)
+    if ai_verdict is not None:
+        is_scam = ai_verdict
+    logging.info(f"Юзер: {message.from_user.full_name} [{msg_count}/{IMMUNITY_THRESHOLD}] | Скам: {prob:.2f} | AI: {ai_verdict} | Текст: {text[:35]}")
 
     if is_scam:
         if await is_chat_admin_now(message.chat.id, user_id):
@@ -313,9 +335,10 @@ async def handle_group_message(message: Message):
             await message.delete()
         except Exception:
             pass
-        await ban_user(message.chat.id, user_id, message.from_user.full_name, f"ML ({prob:.2f}): {text[:35]}")
+        await ban_user(message.chat.id, user_id, message.from_user.full_name, f"ML ({prob:.2f}), AI: {ai_verdict}: {text[:35]}")
     else:
-        record_user_activity(user_id, msg_count + 1)
+        # Поки чекали на AI, лічильник міг змінитися
+        record_user_activity(user_id, user_message_counts.get(user_id, 0) + 1)
 
 async def health_check(request):
     return web.Response(text="Bot is alive!")
@@ -343,6 +366,7 @@ async def load_state():
             logging.warning(f"⏳ База недоступна (спроба {attempt}/5): {e!r}")
             await asyncio.sleep(attempt * 2)
     logging.info(f"💾 Завантажено учасників: {len(user_message_counts)}, прикладів /train: {len(extra_scam_examples)}")
+    logging.info(f"🤖 AI-перевірка: {'увімкнена' if ai_enabled() else 'вимкнена'}")
 
 async def main():
     if isinstance(storage, SQLiteStorage) and os.environ.get("RENDER"):
