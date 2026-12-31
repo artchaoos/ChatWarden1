@@ -6,8 +6,9 @@ import time
 from aiohttp import web
 from aiogram import Bot, Dispatcher, F
 from aiogram.dispatcher.event.bases import SkipHandler
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command
-from aiogram.types import Message
+from aiogram.types import ChatMemberUpdated, Message
 from ai import ask_ai, is_enabled as ai_enabled
 from storage import SQLiteStorage, create_storage
 from train import build_model, sanitize_text
@@ -38,6 +39,12 @@ AI_MIN_LETTERS = 12
 user_message_counts: dict[int, int] = {}
 unsaved_users: set[int] = set()
 IMMUNITY_THRESHOLD = 10
+
+# Новачки: (chat_id, user_id) тих, хто вступив уже при боті. Копія в пам'яті, постійна версія в базі
+joined_members: set[tuple[int, int]] = set()
+unsaved_joins: set[tuple[int, int]] = set()
+# Старожили: учасники, вступу яких бот не бачив. Кеш, щоб не питати Telegram щоразу
+old_timers: set[tuple[int, int]] = set()
 
 # Кеш адмінів: chat_id -> (час наступного оновлення, ID адмінів)
 admins_cache: dict[int, tuple[float, set[int]]] = {}
@@ -74,21 +81,45 @@ async def flush_user_counts():
         unsaved_users.update(batch)  # Спробуємо ще раз під час наступного запису
         raise
 
+def record_join(chat_id: int, user_id: int):
+    """Запам'ятовує, що юзер вступив при боті, тобто він новачок, а не старожил"""
+    key = (chat_id, user_id)
+    old_timers.discard(key)
+    if key not in joined_members:
+        joined_members.add(key)
+        unsaved_joins.add(key)
+
+async def load_joins():
+    joined_members.update(await storage.load_joins())
+
+async def flush_joins():
+    if not unsaved_joins:
+        return
+    batch = set(unsaved_joins)
+    unsaved_joins.clear()
+    try:
+        await storage.save_joins(batch)
+    except BaseException:
+        unsaved_joins.update(batch)  # Спробуємо ще раз під час наступного запису
+        raise
+
 async def flush_loop():
     # Перший запис раніше: під час деплою старий сервер ще міг дописати
-    # лічильники після нашого старту, тому один раз перечитуємо базу
+    # дані після нашого старту, тому один раз перечитуємо базу
     delay = min(120, storage.flush_interval)
     reloaded = False
     while True:
         await asyncio.sleep(delay)
         delay = storage.flush_interval
         try:
+            await flush_joins()
             await flush_user_counts()
             if not reloaded:
+                await load_joins()
                 await load_user_counts()
                 reloaded = True
         except Exception as e:
-            logging.error(f"❌ Не вдалося зберегти лічильники: {e!r}")
+            logging.error(f"❌ Не вдалося зберегти дані в базу: {e!r}")
 
 async def retrain_model():
     """Навчає модель у потоці, щоб не блокувати обробку повідомлень"""
@@ -144,6 +175,33 @@ async def is_chat_admin_now(chat_id: int, user_id: int) -> bool:
     except Exception:
         return await is_chat_admin(chat_id, user_id)
 
+def is_member(member) -> bool:
+    return member.status in ("member", "administrator", "creator") or (
+        member.status == "restricted" and member.is_member
+    )
+
+async def is_old_timer(chat_id: int, user_id: int) -> bool:
+    """Старожил: зараз учасник чату, а його вступу бот не бачив.
+    Коментатори, які не вступали в групу, сюди не потрапляють"""
+    key = (chat_id, user_id)
+    if key in joined_members:
+        return False
+    if key in old_timers:
+        return True
+    try:
+        member = await bot.get_chat_member(chat_id, user_id)
+    except TelegramBadRequest:
+        return False  # Telegram не знає такого учасника
+    except Exception as e:
+        # Краще пропустити одне повідомлення, ніж забанити старожила через збій мережі
+        logging.error(f"❌ Не вдалося перевірити учасника {user_id}: {e}")
+        return True
+    # Поки чекали на відповідь, міг прийти запис про вступ
+    if not is_member(member) or key in joined_members:
+        return False
+    old_timers.add(key)
+    return True
+
 async def get_linked_channel_id(chat_id: int) -> int | None:
     """Отримує ID основного каналу, якщо група використовується для коментарів"""
     if chat_id not in linked_channels_cache:
@@ -160,6 +218,19 @@ async def ban_user(chat_id: int, user_id: int, user_name: str, reason: str):
         logging.info(f"🔨 ЗАБАНЕНО: {user_name} (ID: {user_id}) | Причина: {reason}")
     except Exception as e:
         logging.error(f"❌ Не вдалося забанити {user_id}: {e}")
+
+# --- ВСТУП І ВИХІД УЧАСНИКІВ ---
+# Telegram надсилає ці події, лише якщо бот адмін. Вступ треба записати до першого
+# await, бо повідомлення новачка може оброблятися паралельно
+@dp.chat_member(F.chat.type.in_({"group", "supergroup"}))
+async def handle_member_change(event: ChatMemberUpdated):
+    user = event.new_chat_member.user
+    if user.is_bot:
+        return
+    if not is_member(event.new_chat_member):
+        old_timers.discard((event.chat.id, user.id))
+    elif not is_member(event.old_chat_member):
+        record_join(event.chat.id, user.id)
 
 # --- КОМАНДА /train (ТІЛЬКИ ДЛЯ АДМІНІВ) ---
 @dp.message(F.chat.type.in_({"group", "supergroup"}), Command("train"))
@@ -228,11 +299,13 @@ async def cmd_stats(message: Message):
         raise SkipHandler  # Не адмін: далі працює звичайний фільтр
     cache_size = len(user_message_counts)
     immune_users = sum(1 for c in user_message_counts.values() if c >= IMMUNITY_THRESHOLD)
+    newcomers = sum(1 for chat_id, _ in joined_members if chat_id == message.chat.id)
     extra_examples = len(extra_scam_examples)
     await message.reply(
         f"📊 <b>Bot Stats</b>\n"
         f"Tracked users: {cache_size}\n"
         f"Immune (≥{IMMUNITY_THRESHOLD} msgs): {immune_users}\n"
+        f"Joined this chat since bot was added: {newcomers}\n"
         f"Extra scam examples: {extra_examples}\n"
         f"Model threshold: {SCAM_THRESHOLD}\n"
         f"AI: {'on' if ai_enabled() else 'off'}",
@@ -264,6 +337,17 @@ async def cmd_test(message: Message):
 @dp.message(F.chat.type.in_({"group", "supergroup"}))
 @dp.edited_message(F.chat.type.in_({"group", "supergroup"}))
 async def handle_group_message(message: Message):
+    # Запасний спосіб побачити вступ, якщо бот ще не адмін
+    for user in message.new_chat_members or []:
+        if not user.is_bot:
+            record_join(message.chat.id, user.id)
+    # Група стала супергрупою і отримала новий ID: переносимо новачків
+    if message.migrate_to_chat_id:
+        for chat_id, user_id in list(joined_members):
+            if chat_id == message.chat.id:
+                record_join(message.migrate_to_chat_id, user_id)
+        return
+
     # 1. БЛОК СПАМУ ВІД ІМЕНІ СТОРОННІХ КАНАЛІВ (sender_chat)
     if message.sender_chat:
         sender_id = message.sender_chat.id
@@ -297,6 +381,10 @@ async def handle_group_message(message: Message):
     # 2. Перевірка імунітету (10+ нормальних повідомлень)
     msg_count = user_message_counts.get(user_id, 0)
     if msg_count >= IMMUNITY_THRESHOLD:
+        return
+
+    # Імунітет старожилів: вони були в чаті ще до бота
+    if await is_old_timer(message.chat.id, user_id):
         return
 
     # 3. Блок репостів від новачків
@@ -353,11 +441,12 @@ async def start_web_server():
     await site.start()
 
 async def load_state():
-    """Завантажує дані з бази. Без лічильників бот банив би давніх учасників,
-    тому якщо база недоступна, краще не стартувати зовсім"""
+    """Завантажує дані з бази. Без них бот банив би активних учасників
+    і вважав би новачків старожилами, тому якщо база недоступна, краще не стартувати зовсім"""
     for attempt in range(1, 6):
         try:
             await load_user_counts()
+            await load_joins()
             extra_scam_examples[:] = await storage.load_examples()
             break
         except Exception as e:
@@ -365,7 +454,7 @@ async def load_state():
                 raise
             logging.warning(f"⏳ База недоступна (спроба {attempt}/5): {e!r}")
             await asyncio.sleep(attempt * 2)
-    logging.info(f"💾 Завантажено учасників: {len(user_message_counts)}, прикладів /train: {len(extra_scam_examples)}")
+    logging.info(f"💾 Завантажено учасників: {len(user_message_counts)}, вступів: {len(joined_members)}, прикладів /train: {len(extra_scam_examples)}")
     logging.info(f"🤖 AI-перевірка: {'увімкнена' if ai_enabled() else 'вимкнена'}")
 
 async def main():
@@ -378,11 +467,14 @@ async def main():
 
     flush_task = asyncio.create_task(flush_loop())
     try:
-        await bot.delete_webhook(drop_pending_updates=True)
+        # Не відкидаємо події, що накопичилися, поки бот був вимкнений (Telegram
+        # тримає їх до 24 год): інакше ті, хто тоді вступив, стали б старожилами
+        await bot.delete_webhook(drop_pending_updates=False)
         await dp.start_polling(bot)
     finally:
         flush_task.cancel()
         await asyncio.gather(flush_task, return_exceptions=True)
+        await flush_joins()
         await flush_user_counts()
 
 if __name__ == "__main__":
